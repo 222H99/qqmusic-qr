@@ -1,0 +1,244 @@
+/**
+ * cxxi · QQ 音乐扫码服务 —— Netlify Functions 版（无状态，不需要绑卡）
+ * 入口：/.netlify/functions/qq
+ * 登录态不落在服务端：扫码会话的 Cookie 编码进 key 交给浏览器，登录成功后整段 Cookie 回给浏览器。
+ */
+const https = require('https');
+
+const UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1';
+
+/* ---------- cookie jar ---------- */
+function jar() { return new Map(); }
+function jarGet(j, n) { return j.get(n) || ''; }
+function jarStr(j) { return Array.from(j.entries()).map(function (e) { return e[0] + '=' + e[1]; }).join('; '); }
+function jarFromStr(str) {
+  const j = jar();
+  String(str || '').split(';').forEach(function (p) {
+    const i = p.indexOf('=');
+    if (i > 0) { const n = p.slice(0, i).trim(), v = p.slice(i + 1).trim(); if (n && v) j.set(n, v); }
+  });
+  return j;
+}
+function absorb(j, res) {
+  const sc = res.headers['set-cookie'] || [];
+  sc.forEach(function (line) {
+    const p = String(line).split(';')[0];
+    const i = p.indexOf('=');
+    if (i > 0) { const n = p.slice(0, i).trim(), v = p.slice(i + 1).trim(); if (n && v && v !== 'deleted') j.set(n, v); }
+  });
+}
+
+/* ---------- http ---------- */
+function request(url, opt) {
+  opt = opt || {};
+  return new Promise(function (resolve, reject) {
+    let u;
+    try { u = new URL(url); } catch (e) { return reject(e); }
+    const headers = Object.assign({ 'User-Agent': UA, 'Accept': '*/*' }, opt.headers || {});
+    if (opt.jar && opt.jar.size) headers.Cookie = jarStr(opt.jar);
+    const req = https.request({ hostname: u.hostname, path: u.pathname + u.search, method: opt.method || 'GET', headers: headers }, function (res) {
+      const chunks = [];
+      res.on('data', function (c) { chunks.push(c); });
+      res.on('end', function () {
+        if (opt.jar) absorb(opt.jar, res);
+        const buf = Buffer.concat(chunks);
+        resolve({ status: res.statusCode, headers: res.headers, buf: buf, text: buf.toString('utf8') });
+      });
+    });
+    req.on('error', reject);
+    req.setTimeout(opt.timeout || 8000, function () { req.destroy(new Error('请求超时')); });
+    if (opt.body) req.write(opt.body);
+    req.end();
+  });
+}
+async function follow(url, opt) {
+  let cur = url, hops = 0;
+  while (hops++ < 8) {
+    const r = await request(cur, opt);
+    const loc = r.headers.location;
+    if (r.status >= 300 && r.status < 400 && loc) { cur = new URL(loc, cur).href; continue; }
+    return r;
+  }
+  throw new Error('跳转过多');
+}
+function parseLoose(text) {
+  let t = String(text || '').trim();
+  if (t[0] === '{' || t[0] === '[') { try { return JSON.parse(t); } catch (e) { return null; } }
+  const i = t.indexOf('('), j2 = t.lastIndexOf(')');
+  if (i >= 0 && j2 > i) { try { return JSON.parse(t.slice(i + 1, j2)); } catch (e) { return null; } }
+  return null;
+}
+
+/* ---------- 无状态 key ---------- */
+function b64u(s) { return Buffer.from(String(s), 'utf8').toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); }
+function unb64u(s) { s = String(s).replace(/-/g, '+').replace(/_/g, '/'); return Buffer.from(s, 'base64').toString('utf8'); }
+function h33(s) { let h = 0; for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) & 0x7fffffff; return h; }
+function uinOf(j) {
+  const raw = jarGet(j, 'uin') || jarGet(j, 'qm_uin') || jarGet(j, 'p_uin') || '';
+  return String(raw).replace(/\D/g, '').replace(/^0+/, '');
+}
+
+/* ---------- 扫码 ---------- */
+async function qrNew() {
+  const j = jar();
+  const xurl = 'https://xui.ptlogin2.qq.com/cgi-bin/xlogin?appid=716027609&daid=383&style=33&hide_title_bar=1'
+    + '&low_login=0&qlogin_auto_login=1&no_verifyimg=1&link_target=blank&target=self'
+    + '&s_url=' + encodeURIComponent('https://y.qq.com/') + '&pt_3rd_aid=100497308';
+  await follow(xurl, { jar: j, headers: { 'Referer': 'https://y.qq.com/' } });
+  const r = await request('https://ssl.ptlogin2.qq.com/ptqrshow?appid=716027609&e=2&l=M&s=3&d=150&v=4&t=' + Date.now() + '&daid=383&pt_3rd_aid=100497308', { jar: j, headers: { 'Referer': 'https://xui.ptlogin2.qq.com/' } });
+  const sig = jarGet(j, 'qrsig');
+  if (!sig) throw new Error('没拿到二维码');
+  return { key: 'k' + b64u(jarStr(j)), img: 'data:image/png;base64,' + r.buf.toString('base64') };
+}
+
+async function qrCheck(key) {
+  if (!key || key[0] !== 'k') return { code: '65', msg: '二维码已过期，点一下刷新' };
+  let j;
+  try { j = jarFromStr(unb64u(key.slice(1))); } catch (e) { return { code: '65', msg: '二维码已过期，点一下刷新' }; }
+  const sig = jarGet(j, 'qrsig');
+  if (!sig) return { code: '65', msg: '二维码已过期，点一下刷新' };
+  const url = 'https://ssl.ptlogin2.qq.com/ptqrlogin?u1=' + encodeURIComponent('https://graph.qq.com/oauth2.0/login_jump')
+    + '&ptqrtoken=' + h33(sig) + '&ptredirect=0&h=1&t=1&g=1&from_ui=1&ptlang=2052&action=0-0-' + Date.now()
+    + '&js_ver=20120116&js_type=1&login_sig=' + encodeURIComponent(jarGet(j, 'pt_login_sig'))
+    + '&pt_uistyle=40&aid=716027609&daid=383&pt_3rd_aid=100497308&has_onekey=1';
+  const r = await request(url, { jar: j, headers: { 'Referer': 'https://xui.ptlogin2.qq.com/' } });
+  const m = r.text.match(/ptuiCB\('(\d+)','0','([^']*)','0','([^']*)'\s*,\s*'([^']*)'\s*\)/);
+  if (!m) return { code: '-1', msg: '解析失败：' + String(r.text).slice(0, 90).replace(/\s+/g, ' ') };
+  const code = m[1], cb = m[2], msg = m[3], nick = m[4];
+  if (code !== '0') return { code: code, msg: msg };
+  let ok = false;
+  try {
+    await follow(cb, { jar: j });
+    await follow('https://y.qq.com/', { jar: j });
+    try {
+      await request('https://u.y.qq.com/cgi-bin/musicu.fcg?format=json&data=' + encodeURIComponent(JSON.stringify({ comm: { ct: 24, cv: 0 }, req: { module: 'music.UserInfo.userInfoServer', method: 'GetLoginUserInfo', param: {} } })), { jar: j, headers: { 'Referer': 'https://y.qq.com/' } });
+    } catch (e) { }
+    ok = true;
+  } catch (e) { ok = false; }
+  const uin = uinOf(j);
+  if (ok && uin) { try { await apiPlaylists(j, uin); } catch (e) { } }
+  return { code: '0', msg: msg, nick: nick || (uin ? ('QQ ' + uin) : ''), uin: uin, cookie: ok && uin ? jarStr(j) : '', ok: !!(ok && uin) };
+}
+
+/* ---------- 业务 ---------- */
+async function qqFetchJson(url, j) {
+  const r = await request(url, { jar: j, headers: { 'Referer': 'https://y.qq.com/' } });
+  return parseLoose(r.text);
+}
+async function qqPost(obj, j) {
+  const b = JSON.stringify(obj);
+  const r = await request('https://u.y.qq.com/cgi-bin/musicu.fcg', {
+    method: 'POST', body: b, jar: j, headers: { 'Referer': 'https://y.qq.com/', 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(b) }
+  });
+  return parseLoose(r.text);
+}
+function songRow(x) {
+  const al = x.album || {};
+  const alMid = al.mid || x.albummid || '';
+  const ar = (x.singer || []).map(function (s) { return s && s.name; }).filter(Boolean).join(' / ');
+  return {
+    mid: x.mid || x.songmid || '', title: x.name || x.title || x.songname || '未知歌曲',
+    artist: ar || x.singername || '未知歌手', album: al.name || x.albumname || '',
+    cover: alMid ? ('https://y.qq.com/music/photo_new/T002R300x300M000' + alMid + '.jpg') : '',
+    dur: Number(x.interval) || 0
+  };
+}
+async function apiPlaylists(j, uin) {
+  const d = await qqFetchJson('https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss?hostuin=' + uin
+    + '&inCharset=utf8&outCharset=utf-8&notice=0&format=json&uin=' + uin + '&needNewCode=1&g_tk=5381', j);
+  const list = ((d && d.data) || {}).disslist || [];
+  return list.map(function (x) { return { id: String(x.dissid), name: x.dissname, cover: x.logo || '', count: x.song_count || 0 }; });
+}
+async function apiPlaylist(j, id) {
+  const d = await qqFetchJson('https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=0&disstid='
+    + id + '&format=json&g_tk=5381&loginUin=0&hostUin=0&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0', j);
+  const cd = (d && d.cdlist && d.cdlist[0]) || {};
+  const songs = (cd.songlist || []).map(songRow).filter(function (t) { return t.mid; });
+  return { name: cd.dissname || '', songs: songs };
+}
+async function apiSongUrl(j, mid) {
+  const d = await qqPost({ req_0: { module: 'vkey.GetVkeyServer', method: 'CgiGetVkey', param: { guid: '10000', songmid: [mid], songtype: [0], uin: '0', loginflag: 1, platform: '20' } } }, j);
+  const data = (d && d.req_0 && d.req_0.data) || {};
+  const info = (data.midurlinfo && data.midurlinfo[0]) || {};
+  const sip = (data.sip && data.sip[0]) || '';
+  return info.purl ? (sip + info.purl) : '';
+}
+async function apiSearch(j, word, n) {
+  const d = await qqPost({ comm: { ct: '19', cv: '1859', uin: '0' }, req_0: { module: 'music.search.SearchCgiService', method: 'DoSearchForQQMusicDesktop', param: { query: word, num_per_page: n || 20, page_num: 1, search_type: 0 } } }, j);
+  const body = (((d || {}).req_0 || {}).data || {}).body || {};
+  return ((body.song || {}).list || []).map(songRow);
+}
+
+/* ---------- handler ---------- */
+function cors() {
+  return {
+    'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*',
+    'Access-Control-Allow-Methods': 'GET,POST,OPTIONS', 'Cache-Control': 'no-store',
+    'Content-Type': 'application/json; charset=utf-8'
+  };
+}
+function out(obj, code) { return { statusCode: code || 200, headers: cors(), body: JSON.stringify(obj) }; }
+
+exports.handler = async function (event) {
+  const hdrs = event.headers || {};
+  if (event.httpMethod === 'OPTIONS') return { statusCode: 204, headers: cors(), body: '' };
+
+  const allowList = String(process.env.ALLOW_ORIGIN || '').split(',').map(function (x) { return x.trim().replace(/\/+$/, ''); }).filter(Boolean);
+  if (allowList.length) {
+    const og = String(hdrs.origin || hdrs.Origin || '').replace(/\/+$/, '');
+    if (og && allowList.indexOf(og) < 0) return out({ ok: false, error: '这个服务只给指定站点用' }, 403);
+  }
+
+  let p = event.path || '/';
+  p = p.replace(/^.*\/\.netlify\/functions\/[^/]+/, '') || '/';
+  p = p.replace(/\/+$/, '') || '/';
+
+  const q = Object.assign({}, event.queryStringParameters || {});
+  const hc = hdrs['x-qq-cookie'] || hdrs['X-QQ-Cookie'];
+  if (hc) q.cookieStr = String(hc);
+  const j = q.cookieStr ? jarFromStr(q.cookieStr) : null;
+
+  try {
+    if (p === '/' || p === '/status') return out({ ok: true, name: 'cxxi-qqmusic', mode: 'stateless-netlify', now: Date.now() });
+    if (p === '/qr/new') { const r = await qrNew(); return out({ ok: true, key: r.key, img: r.img }); }
+    if (p === '/qr/check') {
+      if (!q.key) return out({ ok: false, error: '缺少 key' }, 400);
+      const r = await qrCheck(q.key);
+      return out(Object.assign({ ok: true }, r));
+    }
+    if (p === '/logout') return out({ ok: true, note: '无状态服务：登录态在浏览器本地' });
+    if (p === '/me') {
+      if (!j) return out({ ok: false, error: '还没登录' }, 401);
+      const uin = uinOf(j) || q.uin || '';
+      let alive = false;
+      if (uin) { try { await apiPlaylists(j, uin); alive = true; } catch (e) { alive = false; } }
+      if (!alive) return out({ ok: false, error: '登录已过期，请重新扫码' }, 401);
+      return out({ ok: true, uin: uin, nick: q.nick || ('QQ ' + uin), avatar: uin ? ('https://q1.qlogo.cn/g?b=qq&nk=' + uin + '&s=100') : '' });
+    }
+    if (p === '/playlists') {
+      if (!j) return out({ ok: false, error: '还没登录' }, 401);
+      const uin = q.uin || uinOf(j);
+      if (!uin) return out({ ok: false, error: '缺少 QQ 号' }, 400);
+      return out({ ok: true, list: await apiPlaylists(j, uin) });
+    }
+    if (p === '/playlist') {
+      if (!j) return out({ ok: false, error: '还没登录' }, 401);
+      if (!q.id) return out({ ok: false, error: '缺少歌单 id' }, 400);
+      const r = await apiPlaylist(j, q.id);
+      return out({ ok: true, name: r.name, songs: r.songs });
+    }
+    if (p === '/songurl') {
+      if (!j) return out({ ok: false, error: '还没登录' }, 401);
+      if (!q.mid) return out({ ok: false, error: '缺少 mid' }, 400);
+      return out({ ok: true, url: await apiSongUrl(j, q.mid) });
+    }
+    if (p === '/search') {
+      if (!j) return out({ ok: false, error: '还没登录' }, 401);
+      if (!q.key && !q.word) return out({ ok: false, error: '缺少关键词' }, 400);
+      return out({ ok: true, songs: await apiSearch(j, q.key || q.word, Number(q.n) || 20) });
+    }
+    return out({ ok: false, error: 'not found', path: p }, 404);
+  } catch (e) {
+    return out({ ok: false, error: String((e && e.message) || e) }, 500);
+  }
+};
