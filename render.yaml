@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: cxxi-qqmusic
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./Dockerfile
+    autoDeploy: true
+    envVars:
+      - key: PORT
+        value: 3000
