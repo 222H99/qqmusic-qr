@@ -75,7 +75,8 @@ function parseLoose(text) {
 
 /* ---------------- 无状态设计 ----------------
  * 服务端不保存任何人的 QQ 登录态：扫码成功后把 cookie 一次性交回发起扫码的浏览器，
- * 由那个浏览器自己保存，之后每次请求用 ?cookieStr= 带上来。
+ * 由那个浏览器自己保存，之后每次请求用请求头 X-QQ-Cookie 带上来
+ * （旧版 ?cookieStr= 仍兼容，但不建议，会留在访问日志里）。
  * 这样公开站点也不会串号，服务重启也不用重扫。
  */
 function jarFromStr(str) {
@@ -234,6 +235,9 @@ const server = http.createServer(async function (req, res) {
   const u = new URL(req.url, 'http://x');
   const q = {};
   u.searchParams.forEach(function (v, k) { q[k] = v; });
+  // 登录态优先从请求头拿：不进 URL，就不会出现在访问日志/历史/Referer 里
+  const hk = req.headers['x-qq-cookie'];
+  if (hk) q.cookieStr = String(hk);
   const p = u.pathname.replace(/\/+$/, '') || '/';
   try {
     if (p === '/' || p === '/status') {
