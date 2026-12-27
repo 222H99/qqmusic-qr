@@ -11,7 +11,10 @@ const crypto = require('crypto');
 
 const PORT = process.env.PORT || 3300;
 const UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1';
-const DATA_FILE = path.join(__dirname, 'login.json');
+// 登录态存哪：云平台（Railway/Render）挂卷后把 DATA_DIR 指到卷目录，重启不丢
+const DATA_DIR = process.env.DATA_DIR || __dirname;
+try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch (e) { }
+const DATA_FILE = path.join(DATA_DIR, 'login.json');
 
 /* ---------------- cookie jar ---------------- */
 function jar() { return new Map(); }
