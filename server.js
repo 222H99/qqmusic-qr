@@ -73,15 +73,11 @@ function parseLoose(text) {
   return null;
 }
 
-/* ---------------- 登录态 ---------------- */
-let state = { cookie: '', uin: '', nick: '', avatar: '', ts: 0 };
-try {
-  const saved = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
-  if (saved && saved.cookie) state = saved;
-} catch (e) { }
-function saveState() {
-  try { fs.writeFileSync(DATA_FILE, JSON.stringify(state)); } catch (e) { }
-}
+/* ---------------- 无状态设计 ----------------
+ * 服务端不保存任何人的 QQ 登录态：扫码成功后把 cookie 一次性交回发起扫码的浏览器，
+ * 由那个浏览器自己保存，之后每次请求用 ?cookieStr= 带上来。
+ * 这样公开站点也不会串号，服务重启也不用重扫。
+ */
 function jarFromStr(str) {
   const j = jar();
   String(str || '').split(';').forEach(function (p) {
@@ -90,19 +86,11 @@ function jarFromStr(str) {
   });
   return j;
 }
-let stateJar = null;
 function sessionJar(q) {
   if (q && q.cookieStr) return jarFromStr(q.cookieStr);
-  if (!state.cookie) return null;
-  if (!stateJar) stateJar = jarFromStr(state.cookie);
-  return stateJar;
+  return null;
 }
-let lastSave = 0;
-function syncJar(j) {
-  if (!j) return;
-  state.cookie = jarStr(j);
-  if (Date.now() - lastSave > 20000) { lastSave = Date.now(); saveState(); }
-}
+function syncJar() { /* 无状态：不落盘 */ }
 function uinOf(j) {
   const raw = jarGet(j, 'uin') || jarGet(j, 'qm_uin') || jarGet(j, 'p_uin') || '';
   return String(raw).replace(/\D/g, '').replace(/^0+/, '');
@@ -152,13 +140,16 @@ async function qrCheck(key) {
     } catch (e) { ok = false; }
     const uin = uinOf(s.jar);
     s.status = 'ok';
+    let cookieOut = '';
     if (ok && uin) {
-      stateJar = s.jar;
-      state = { cookie: jarStr(s.jar), uin: uin, nick: nick || ('QQ ' + uin), avatar: 'https://q1.qlogo.cn/g?b=qq&nk=' + uin + '&s=100', ts: Date.now() };
-      saveState();
       try { await apiPlaylists(s.jar, uin); } catch (e) { }
+      cookieOut = jarStr(s.jar);
     }
-    return { code: '0', msg: msg, nick: state.nick, uin: state.uin, ok: !!(ok && uin) };
+    qrSessions.delete(key);
+    return {
+      code: '0', msg: msg, nick: nick || (uin ? ('QQ ' + uin) : ''),
+      uin: uin, cookie: cookieOut, ok: !!(ok && uin)
+    };
   }
   if (code === '65') s.status = 'expired';
   return { code: code, msg: msg };
@@ -210,7 +201,7 @@ async function apiPlaylist(j, id) {
   return { name: cd.dissname || '', songs: songs };
 }
 async function apiSongUrl(j, mid) {
-  const d = await qqPost({ req_0: { module: 'vkey.GetVkeyServer', method: 'CgiGetVkey', param: { guid: '10000', songmid: [mid], songtype: [0], uin: state.uin || '0', loginflag: 1, platform: '20' } } }, j);
+  const d = await qqPost({ req_0: { module: 'vkey.GetVkeyServer', method: 'CgiGetVkey', param: { guid: '10000', songmid: [mid], songtype: [0], uin: '0', loginflag: 1, platform: '20' } } }, j);
   const data = (d && d.req_0 && d.req_0.data) || {};
   const info = (data.midurlinfo && data.midurlinfo[0]) || {};
   const sip = (data.sip && data.sip[0]) || '';
@@ -246,7 +237,7 @@ const server = http.createServer(async function (req, res) {
   const p = u.pathname.replace(/\/+$/, '') || '/';
   try {
     if (p === '/' || p === '/status') {
-      return json(res, { ok: true, name: 'cxxi-qqmusic', logged: !!state.cookie, uin: state.uin, nick: state.nick });
+      return json(res, { ok: true, name: 'cxxi-qqmusic', mode: 'stateless', now: Date.now() });
     }
     if (p === '/qr/new') {
       const r = await qrNew();
@@ -258,19 +249,22 @@ const server = http.createServer(async function (req, res) {
       return json(res, Object.assign({ ok: true }, r));
     }
     if (p === '/logout') {
-      state = { cookie: '', uin: '', nick: '', avatar: '', ts: 0 };
-      stateJar = null;
-      saveState();
-      return json(res, { ok: true });
+      return json(res, { ok: true, note: '无状态服务：登录态在浏览器本地，清掉本地即可' });
     }
     if (p === '/me') {
-      if (!state.cookie) return json(res, { ok: false, error: '还没登录' }, 401);
-      return json(res, { ok: true, uin: state.uin, nick: state.nick, avatar: state.avatar });
+      const j = sessionJar(q);
+      if (!j) return json(res, { ok: false, error: '还没登录' }, 401);
+      const uin = uinOf(j) || q.uin || '';
+      // 用一次歌单接口验证 cookie 是否还有效
+      let alive = false;
+      if (uin) { try { await apiPlaylists(j, uin); alive = true; } catch (e) { alive = false; } }
+      if (!alive) return json(res, { ok: false, error: '登录已过期，请重新扫码' }, 401);
+      return json(res, { ok: true, uin: uin, nick: q.nick || ('QQ ' + uin), avatar: uin ? ('https://q1.qlogo.cn/g?b=qq&nk=' + uin + '&s=100') : '' });
     }
     if (p === '/playlists') {
       const j = sessionJar(q);
       if (!j) return json(res, { ok: false, error: '还没登录' }, 401);
-      const uin = q.uin || state.uin;
+      const uin = q.uin || uinOf(j);
       if (!uin) return json(res, { ok: false, error: '缺少 QQ 号' }, 400);
       const list = await apiPlaylists(j, uin);
       return json(res, { ok: true, list: list });
