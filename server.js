@@ -228,6 +228,12 @@ function json(res, obj, code) {
   res.end(body);
 }
 const server = http.createServer(async function (req, res) {
+  // 可选防盗用：设置环境变量 ALLOW_ORIGIN=https://你的站点域名 后，只允许该来源调用
+  const allow = process.env.ALLOW_ORIGIN || '';
+  if (allow && req.method !== 'OPTIONS') {
+    const og = String(req.headers.origin || '');
+    if (og && og !== allow) { res.writeHead(403, { 'Access-Control-Allow-Origin': allow, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); return res.end(JSON.stringify({ ok: false, error: '这个服务只给指定站点用' })); }
+  }
   if (req.method === 'OPTIONS') {
     res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*', 'Access-Control-Allow-Methods': 'GET,POST,OPTIONS' });
     return res.end();
